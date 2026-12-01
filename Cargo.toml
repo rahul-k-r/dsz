@@ -4,7 +4,7 @@ members = ["crates/ds-proto", "crates/dsz"]
 
 [workspace.package]
 edition = "2021"
-version = "0.4.28+custom.2"
+version = "0.4.28+custom.3"
 license = "MIT"
 
 [profile.release]
