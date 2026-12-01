@@ -2,7 +2,6 @@ name: Windows checks
 
 on:
   push:
-    branches: [custom]
     tags: ['v*custom.*']
   pull_request:
     branches: [custom]
