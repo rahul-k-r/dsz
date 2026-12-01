@@ -19,7 +19,7 @@ use ds_proto::Buttons;
 
 use super::audio::Sub;
 use super::dsp::{haptic_clip, resample_window, soft_clip, HapticFilter, Limiter, Squeeze};
-use super::game::WINDOW;
+use super::game::{PcmSource, WINDOW};
 use super::opus::{Encoder, Pcm};
 use super::synth::Synth;
 use crate::device::{Device, StreamPacket, MAX_REPORT, SPEAKER_HEADSET, SPEAKER_MUTED, SPEAKER_UNTOUCHED};
@@ -222,6 +222,52 @@ fn add_level(out: &mut [[f32; 2]], input: &mut [[f32; 2]], level: u8, limiter: &
     }
 }
 
+/// Counters at the start of one game audio session.
+#[derive(Default)]
+struct AudioSession {
+    start: Option<Instant>,
+    underruns: u64,
+    dropped: u64,
+    stream: u64,
+}
+
+impl AudioSession {
+    fn start(game: &super::game::GameReader, device: &Device, src: Option<&dyn PcmSource>) -> Self {
+        // Count only this session's pauses.
+        if let Some(src) = src {
+            src.take_arrival_gaps();
+            // Start the delivery figures with the session too.
+            src.log_transport(false);
+        }
+        AudioSession {
+            start: Some(Instant::now()),
+            underruns: game.underruns,
+            dropped: game.dropped.load(Ordering::Relaxed),
+            stream: device.stats.stream_underruns.load(Ordering::Relaxed),
+        }
+    }
+
+    fn log(&self, game: &super::game::GameReader, device: &Device, src: Option<&dyn PcmSource>) {
+        let Some(start) = self.start else { return };
+        let gaps = src.map(|s| s.take_arrival_gaps()).unwrap_or_default();
+        log::info!(
+            "game audio closed after {} s: {} dropout(s) in the game's audio, buffering {} ms ({:?} latency), {} frames cut, {} stream underrun(s); it stopped arriving {} time(s) for {} ms or more, longest {} ms",
+            start.elapsed().as_secs(),
+            game.underruns - self.underruns,
+            game.buffer_ms(),
+            game.latency(),
+            game.dropped.load(Ordering::Relaxed) - self.dropped,
+            device.stats.stream_underruns.load(Ordering::Relaxed) - self.stream,
+            gaps.count,
+            super::game::ArrivalGaps::LATE.as_millis(),
+            gaps.longest.as_millis(),
+        );
+        if let Some(src) = src {
+            src.log_transport(true);
+        }
+    }
+}
+
 pub fn run(engine: &Arc<Engine>, device: &Arc<Device>) {
     crate::platform::timer_resolution_1ms();
     crate::platform::raise_thread_priority(true);
@@ -268,6 +314,12 @@ pub fn run(engine: &Arc<Engine>, device: &Arc<Device>) {
     // audio at all (issue 29).
     let mut was_audio_open = false;
     let mut game_haptics_logged = false;
+    // What the game's audio did while it was open, logged when it closes:
+    // dropouts never reached the log before (issue 49).
+    let mut session = AudioSession::default();
+    // The settings a game's classic rumble plays with, logged once a
+    // session (issue 43).
+    let mut was_game_rumble = false;
 
     // The stream keeps the actuators until this instant; anything that
     // needs it pushes the instant out by `IDLE_AFTER`.
@@ -307,6 +359,7 @@ pub fn run(engine: &Arc<Engine>, device: &Arc<Device>) {
     while !device.stop.load(Ordering::Acquire) {
         let profile = cache.get(engine, device);
         let h = &profile.haptics;
+        game.set_latency(h.latency);
         let vo = &profile.virtual_out;
         // The recording device belongs to the virtual pad, which a held
         // profile doesn't change, so neither does its microphone.
@@ -323,8 +376,16 @@ pub fn run(engine: &Arc<Engine>, device: &Arc<Device>) {
         if audio_open && !was_audio_open {
             game_haptics_logged = false;
             super::log_game_settings(engine, device, &profile, "a game opened the virtual DualSense's sound device");
+            session = AudioSession::start(&game, device, game_src.as_deref());
+        } else if !audio_open && was_audio_open {
+            session.log(&game, device, game_src.as_deref());
         }
         was_audio_open = audio_open;
+        let game_rumble = device.feedback.lock().game.rumble_logged;
+        if game_rumble && !was_game_rumble {
+            super::log_game_settings(engine, device, &profile, "the game rumbles");
+        }
+        was_game_rumble = game_rumble;
         let game_speaker = game_src.is_some() && vo.game_speaker;
         let pc_speaker = h.pc_audio_on_speaker;
         let speaker_allowed = enabled && h.speaker_volume > 0 && (game_speaker || pc_speaker);
@@ -563,16 +624,24 @@ pub fn run(engine: &Arc<Engine>, device: &Arc<Device>) {
         {
             let mut fb = device.feedback.lock();
             let (mut heavy, mut light) = fb.rumble_now(now);
+            let mut held = None;
             if profile.virtual_out.game_rumble {
-                let (gh, gl) = fb.game_rumble_now();
+                // A level the game set and cut since the last block still
+                // plays, for PULSE_MIN at least (issue 43;
+                // `GameState::rumble_to_send`).
+                let ((gh, gl), pending) = fb.game.rumble_to_send(now);
                 heavy = heavy.max(gh);
                 light = light.max(gl);
+                held = pending;
             }
             if profile.rumble.always_classic {
                 // The firmware's rumble emulation plays it (composer).
                 synth.rumble(0, 0, 1.0);
             } else {
                 synth.rumble(heavy, light, h.rumble_intensity);
+                if let Some((seq, raised)) = held {
+                    fb.game.rumble_sent(seq, raised, now);
+                }
             }
             pulses.extend(fb.pulses.drain(..));
         }
@@ -733,6 +802,10 @@ pub fn run(engine: &Arc<Engine>, device: &Arc<Device>) {
                 .fetch_add(underruns, Ordering::Relaxed);
             underruns = 0;
         }
+    }
+    if was_audio_open {
+        let src = device.game_audio.lock().clone();
+        session.log(&game, device, src.as_deref());
     }
     device.microphone.configure(false, true, 100);
     if was_media || capture_used {

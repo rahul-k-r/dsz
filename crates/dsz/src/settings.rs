@@ -82,6 +82,9 @@ pub struct Settings {
     pub language: crate::i18n::Language,
     pub start_with_windows: bool,
     pub start_minimized: bool,
+    /// Restart as administrator at startup, so keys and text from mappings
+    /// also reach programs that run as administrator.
+    pub run_as_admin: bool,
     pub close_to_tray: bool,
     /// The minimize button hides the window to the tray.
     pub minimize_to_tray: bool,
@@ -171,6 +174,58 @@ pub struct Settings {
     pub upstream_update_seen: Option<String>,
     /// Motion server for emulators (cemuhook/DSU, UDP 26760).
     pub dsu_enabled: bool,
+    /// On-screen battery overlay (see `battery_overlay`). Off by default.
+    pub battery_overlay: BatteryOverlay,
+}
+
+/// Screen corner the battery overlay sits in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OverlayCorner {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl OverlayCorner {
+    pub const ALL: [OverlayCorner; 4] = [
+        OverlayCorner::TopLeft,
+        OverlayCorner::TopRight,
+        OverlayCorner::BottomLeft,
+        OverlayCorner::BottomRight,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            OverlayCorner::TopLeft => "Top left",
+            OverlayCorner::TopRight => "Top right",
+            OverlayCorner::BottomLeft => "Bottom left",
+            OverlayCorner::BottomRight => "Bottom right",
+        }
+    }
+}
+
+/// The battery overlay's low-battery warning. A mapping (Show battery
+/// overlay) shows it on a button, with its own corner and time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BatteryOverlay {
+    /// Show it once when a controller on battery drops below
+    /// `low_percent`, and again at each lower step.
+    pub on_low: bool,
+    pub low_percent: u8,
+    /// How long the warning stays, in milliseconds.
+    pub show_ms: u32,
+}
+
+impl Default for BatteryOverlay {
+    fn default() -> Self {
+        BatteryOverlay {
+            on_low: false,
+            low_percent: 20,
+            show_ms: crate::battery_overlay::DEFAULT_MS,
+        }
+    }
 }
 
 /// A fresh install's default profile, and the one to fall back on while it
@@ -183,6 +238,7 @@ impl Default for Settings {
             language: crate::i18n::Language::English,
             start_with_windows: false,
             start_minimized: false,
+            run_as_admin: false,
             close_to_tray: true,
             minimize_to_tray: false,
             default_profile: DEFAULT_PROFILE.into(),
@@ -215,6 +271,7 @@ impl Default for Settings {
             check_updates: true,
             upstream_update_seen: None,
             dsu_enabled: false,
+            battery_overlay: BatteryOverlay::default(),
         }
     }
 }
@@ -283,6 +340,20 @@ mod tests {
         assert_eq!(parsed, Settings::default());
         let parsed: Settings = serde_json::from_str(r#"{"battery_bars":true}"#).unwrap();
         assert!(parsed.battery_bars);
+    }
+
+    #[test]
+    fn overlay_input_legacy_key_is_ignored() {
+        // The Game Bar input fallback is always on; a settings.json from
+        // the short-lived opt-in still loads, and the key is not saved.
+        let mut old = serde_json::to_value(Settings::default()).unwrap();
+        old.as_object_mut().unwrap().insert("overlay_input".into(), true.into());
+        let parsed: Settings = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed, Settings::default());
+        let saved = serde_json::to_value(&parsed).unwrap();
+        assert!(saved.get("overlay_input").is_none());
+        let parsed: Settings = serde_json::from_str(r#"{"overlay_input":false}"#).unwrap();
+        assert_eq!(parsed, Settings::default());
     }
 
     #[test]

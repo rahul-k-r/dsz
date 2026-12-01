@@ -26,12 +26,32 @@ pub struct Composer {
     /// The last report left the actuators to the firmware's rumble
     /// emulation while the haptic stream runs; see [`Composer::classic_owns`].
     classic: bool,
+    /// The game's held rumble level (sequence, whether it raised the
+    /// level) the last report put on the motors; see [`Composer::take_held`].
+    held: Option<(u64, bool)>,
     /// The battery blend shown, eased toward the battery's level so a 10 %
     /// step doesn't jump; see [`battery_blend`].
     blend: Option<f32>,
     /// Lightbar level for the idle power-off countdown, 1 while in use;
     /// see [`idle_fade`]. Set by the writer before each report.
     pub idle_level: f32,
+    /// L2 and R2 count as held for the other trigger's "only while held"
+    /// effect; see [`trigger_held`].
+    l2_held: bool,
+    r2_held: bool,
+}
+
+/// Whether a trigger counts as held for the other trigger's "only while
+/// held" effect (issue 62): pulled to `hold_at` percent of its travel, and
+/// let go below two thirds of that, so a finger resting at the point
+/// doesn't flick the effect on and off.
+pub fn trigger_held(was: bool, value: u8, hold_at: u8) -> bool {
+    let on = (hold_at.clamp(1, 95) as u32 * 255 + 50) / 100;
+    if was {
+        value as u32 > on * 2 / 3
+    } else {
+        value as u32 >= on
+    }
 }
 
 pub fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
@@ -152,6 +172,35 @@ pub fn profile_player_leds(l: &crate::profile::Lighting, input: &InputState) -> 
     }
 }
 
+/// With no virtual controller in front of it, games (and Steam) talk to
+/// the controller directly, so the motor and trigger fields are theirs
+/// unless DSZ is using them itself (issue 72). Each stays marked while
+/// DSZ's own value is on, and until a report with it off has gone out
+/// marked (`last`, the last report sent; none at connect or after a failed
+/// write), which stops DSZ's rumble or trigger effect. After that it is
+/// left unmarked: a marked motor field, even at zero, puts the firmware in
+/// rumble emulation, and the actuators then ignore a game's haptic audio,
+/// as SDL notes ("Leaving emulated rumble bits off will restore audio
+/// haptics"); a marked trigger field replaces the game's effect. The
+/// lights stay DSZ's: they are the profile's own setting.
+pub fn leave_to_game(state: &mut OutputState, last: Option<&OutputState>) {
+    let motors_off = |s: &OutputState| s.rumble_left == 0 && s.rumble_right == 0;
+    if state.rumble_valid && motors_off(state) && last.is_some_and(|l| !l.rumble_valid || motors_off(l)) {
+        state.rumble_valid = false;
+    }
+    let off = ds_proto::trigger::OFF;
+    if state.right_trigger == off
+        && last.is_some_and(|l| !l.right_trigger_valid || l.right_trigger == off)
+    {
+        state.right_trigger_valid = false;
+    }
+    if state.left_trigger == off
+        && last.is_some_and(|l| !l.left_trigger_valid || l.left_trigger == off)
+    {
+        state.left_trigger_valid = false;
+    }
+}
+
 impl Composer {
     pub fn new() -> Self {
         let now = Instant::now();
@@ -166,8 +215,11 @@ impl Composer {
             motors_on: false,
             classic_until: None,
             classic: false,
+            held: None,
             blend: None,
             idle_level: 1.0,
+            l2_held: false,
+            r2_held: false,
         }
     }
 
@@ -178,6 +230,14 @@ impl Composer {
     /// false with the option off.
     pub fn classic_owns(&self) -> bool {
         self.classic
+    }
+
+    /// The game's held rumble level the last composed report carries on
+    /// the motors, if any (issue 43). The writer passes it to
+    /// [`crate::device::GameState::rumble_sent`] once that report went out.
+    /// None while the stream plays the rumble instead.
+    pub fn take_held(&mut self) -> Option<(u64, bool)> {
+        self.held.take()
     }
 
     /// Lightbar color for the profile at `now`, without overrides.
@@ -369,7 +429,10 @@ impl Composer {
             MuteLed::Pulse => 2,
             MuteLed::Toggle => toggles.mute_engaged as u8,
         };
-        if let (true, Some(m)) = (vo.game_leds, game.mute_led) {
+        // Toggle with button gives the light to the Mute button, as on a
+        // PS5, where games can't set it. Otherwise a game that sends its
+        // own mute LED (issue 50) pins it, and pressing Mute does nothing.
+        if let (true, Some(m), false) = (vo.game_leds, game.mute_led, l.mute_led == MuteLed::Toggle) {
             out.mute_led = m;
         }
         if let Some(m) = overrides.mic_led {
@@ -377,17 +440,34 @@ impl Composer {
         }
 
         // Triggers
-        // Mod overrides, then what the game sent, then the profile.
-        let gl = game.left_trigger.filter(|_| vo.game_triggers);
-        let gr = game.right_trigger.filter(|_| vo.game_triggers);
+        // Mod overrides, then what the game sent, then the profile. The
+        // profile's effect can wait for the other trigger to be held.
+        let t = &p.triggers;
+        self.l2_held = trigger_held(self.l2_held, input.l2, t.hold_at);
+        self.r2_held = trigger_held(self.r2_held, input.r2, t.hold_at);
+        let own = |e: &ds_proto::TriggerEffect, needs: bool, held: bool| {
+            if needs && !held {
+                ds_proto::trigger::OFF
+            } else {
+                e.encode()
+            }
+        };
+        let gl = game
+            .left_trigger
+            .filter(|_| vo.game_triggers)
+            .map(|b| ds_proto::trigger::scale_effect(b, vo.left_game_trigger_strength));
+        let gr = game
+            .right_trigger
+            .filter(|_| vo.game_triggers)
+            .map(|b| ds_proto::trigger::scale_effect(b, vo.right_game_trigger_strength));
         out.left_trigger = overrides
             .left_trigger
             .or(gl)
-            .unwrap_or_else(|| p.triggers.left.encode());
+            .unwrap_or_else(|| own(&t.left, t.left_needs_r2, self.r2_held));
         out.right_trigger = overrides
             .right_trigger
             .or(gr)
-            .unwrap_or_else(|| p.triggers.right.encode());
+            .unwrap_or_else(|| own(&t.right, t.right_needs_l2, self.l2_held));
         if let Some((l2, r2, until)) = feedback.trigger_preview {
             if now < until {
                 if let Some(b) = l2 {
@@ -414,11 +494,16 @@ impl Composer {
         // rumble jitter and skip while the speaker stream ran (issue 43).
         out.rumble_reduction = p.rumble.power_reduction.min(7);
         out.enhanced_rumble = p.rumble.enhanced;
+        // A game's rumble level goes out in at least one report even when
+        // the game cut it before this one, and a pulse it cut short stays
+        // on for PULSE_MIN (`GameState::rumble_to_send`).
         let (mut lo, mut hi) = feedback.rumble_now(now);
+        let mut held = None;
         if vo.game_rumble {
-            let (gh, gl) = feedback.game_rumble_now();
+            let ((gh, gl), pending) = feedback.game.rumble_to_send(now);
             lo = lo.max(gh);
             hi = hi.max(gl);
+            held = pending;
         }
         let rumbling = lo > 0 || hi > 0;
         if !p.rumble.always_classic {
@@ -432,10 +517,13 @@ impl Composer {
         if pcm_haptics && !self.classic {
             out.rumble_valid = self.motors_on;
             self.motors_on = false;
+            // The stream plays the rumble, and lets the held level go.
+            self.held = None;
         } else {
             out.rumble_left = lo;
             out.rumble_right = hi;
             self.motors_on = rumbling;
+            self.held = held;
         }
 
         out
@@ -651,6 +739,173 @@ mod tests {
     }
 
     #[test]
+    fn mute_button_keeps_its_light_from_the_game_when_toggling() {
+        let mut c = Composer::new();
+        let input = InputState::default();
+        let none = crate::device::Overrides::default();
+        let now = Instant::now();
+        let mut fb = crate::device::Feedback::default();
+        fb.game.mute_led = Some(1);
+        let mut p = Profile::default();
+        p.virtual_out.game_leds = true;
+        let mut toggles = crate::device::Toggles::default();
+        let mut led = |p: &Profile, t: &crate::device::Toggles, o: &crate::device::Overrides, fb: &Feedback| {
+            c.compose(p, &input, o, fb, t, false, 0.0, now).mute_led
+        };
+        // Toggle: the Mute button switches it, whatever the game sends.
+        p.lighting.mute_led = MuteLed::Toggle;
+        assert_eq!(led(&p, &toggles, &none, &fb), 0);
+        toggles.mute_engaged = true;
+        assert_eq!(led(&p, &toggles, &none, &fb), 1);
+        toggles.mute_engaged = false;
+        // The other settings still let the game's LED through, as before.
+        for (m, own) in [(MuteLed::Off, 0), (MuteLed::On, 1), (MuteLed::Pulse, 2)] {
+            p.lighting.mute_led = m;
+            for game in [0, 1, 2] {
+                fb.game.mute_led = Some(game);
+                assert_eq!(led(&p, &toggles, &none, &fb), game, "{m:?}");
+            }
+            fb.game.mute_led = None;
+            assert_eq!(led(&p, &toggles, &none, &fb), own, "{m:?} without a game");
+            fb.game.mute_led = Some(1);
+        }
+        // Without the game's lights, the profile, as before.
+        p.virtual_out.game_leds = false;
+        p.lighting.mute_led = MuteLed::Off;
+        assert_eq!(led(&p, &toggles, &none, &fb), 0);
+        // A mod's mic LED still beats everything.
+        p.virtual_out.game_leds = true;
+        p.lighting.mute_led = MuteLed::Toggle;
+        let modded = crate::device::Overrides { mic_led: Some(2), ..Default::default() };
+        assert_eq!(led(&p, &toggles, &modded, &fb), 2);
+    }
+
+    #[test]
+    fn trigger_conditions_off_keep_the_reports() {
+        // Off (the default), the profile's effects go out as they always
+        // did, whatever the triggers do.
+        let mut p = Profile::default();
+        p.triggers.left = ds_proto::TriggerEffect::Feedback { position: 2, strength: 5 };
+        p.triggers.right = ds_proto::TriggerEffect::Weapon { start: 3, end: 6, strength: 7 };
+        let none = crate::device::Overrides::default();
+        let toggles = crate::device::Toggles::default();
+        let fb = crate::device::Feedback::default();
+        let now = Instant::now();
+        let bytes = |o: &OutputState| {
+            let mut b = [0u8; 128];
+            o.build(ds_proto::Connection::Bluetooth, &mut b).to_vec()
+        };
+        let mut c = Composer::new();
+        let mut plain = Composer::new();
+        for (l2, r2) in [(0, 0), (255, 0), (0, 255), (30, 200), (255, 255), (0, 0)] {
+            let input = InputState { l2, r2, ..Default::default() };
+            let o = c.compose(&p, &input, &none, &fb, &toggles, false, 0.0, now);
+            assert_eq!(o.left_trigger, p.triggers.left.encode());
+            assert_eq!(o.right_trigger, p.triggers.right.encode());
+            // The pull doesn't change any byte of the report.
+            let rest = plain.compose(&p, &InputState::default(), &none, &fb, &toggles, false, 0.0, now);
+            assert_eq!(bytes(&o), bytes(&rest), "{l2} {r2}");
+        }
+    }
+
+    #[test]
+    fn trigger_effect_waits_for_the_other_trigger() {
+        let mut p = Profile::default();
+        let shoot = ds_proto::TriggerEffect::Weapon { start: 3, end: 6, strength: 7 };
+        let aim = ds_proto::TriggerEffect::Feedback { position: 1, strength: 3 };
+        p.triggers.right = shoot.clone();
+        p.triggers.left = aim.clone();
+        p.triggers.right_needs_l2 = true;
+        let none = crate::device::Overrides::default();
+        let toggles = crate::device::Toggles::default();
+        let fb = crate::device::Feedback::default();
+        let now = Instant::now();
+        let mut c = Composer::new();
+        let mut at = |l2: u8, r2: u8| {
+            let input = InputState { l2, r2, ..Default::default() };
+            let o = c.compose(&p, &input, &none, &fb, &toggles, false, 0.0, now);
+            (o.left_trigger, o.right_trigger)
+        };
+        let off = ds_proto::trigger::OFF;
+        // R2 is free until L2 is held; L2's own effect is untouched.
+        assert_eq!(at(0, 0), (aim.encode(), off));
+        assert_eq!(at(0, 255), (aim.encode(), off));
+        assert_eq!(at(20, 0).1, off, "under 10 %");
+        assert_eq!(at(26, 0).1, shoot.encode(), "10 %");
+        // Let go only below two thirds of the point.
+        assert_eq!(at(18, 0).1, shoot.encode());
+        assert_eq!(at(16, 0).1, off);
+        assert_eq!(at(255, 255), (aim.encode(), shoot.encode()));
+        assert_eq!(at(0, 255).1, off);
+
+        // A game's or a mod's effect plays as sent.
+        let mut fb = crate::device::Feedback::default();
+        fb.game.right_trigger = Some([0x26, 1, 2, 3, 4, 5, 6, 0, 0, 9, 0]);
+        let mut p2 = p.clone();
+        p2.virtual_out.game_triggers = true;
+        let o = Composer::new().compose(&p2, &InputState::default(), &none, &fb, &toggles, false, 0.0, now);
+        assert_eq!(o.right_trigger, [0x26, 1, 2, 3, 4, 5, 6, 0, 0, 9, 0]);
+        let modded = crate::device::Overrides { right_trigger: Some(shoot.encode()), ..Default::default() };
+        let o = Composer::new().compose(&p, &InputState::default(), &modded, &crate::device::Feedback::default(), &toggles, false, 0.0, now);
+        assert_eq!(o.right_trigger, shoot.encode());
+    }
+
+    #[test]
+    fn game_trigger_strength_scales_only_the_game_effects() {
+        let none = crate::device::Overrides::default();
+        let toggles = crate::device::Toggles::default();
+        let now = Instant::now();
+        let game_l = ds_proto::TriggerEffect::Weapon { start: 2, end: 6, strength: 8 }.encode();
+        let game_r: ds_proto::trigger::EffectBytes = [0x26, 0x0F, 0, 0xFF, 0x0F, 0, 0, 0, 0, 30, 0];
+        let mut fb = crate::device::Feedback::default();
+        fb.game.left_trigger = Some(game_l);
+        fb.game.right_trigger = Some(game_r);
+        let mut p = Profile::default();
+        p.virtual_out.game_triggers = true;
+        let bytes = |o: &OutputState| {
+            let mut b = [0u8; 128];
+            o.build(ds_proto::Connection::Bluetooth, &mut b).to_vec()
+        };
+        // At 100 % (the default) the game's bytes go out as sent, and the
+        // whole report is what it was before the setting existed.
+        let full = Composer::new().compose(&p, &InputState::default(), &none, &fb, &toggles, false, 0.0, now);
+        assert_eq!((full.left_trigger, full.right_trigger), (game_l, game_r));
+        let mut explicit = p.clone();
+        explicit.virtual_out.left_game_trigger_strength = 100;
+        explicit.virtual_out.right_game_trigger_strength = 100;
+        let o = Composer::new().compose(&explicit, &InputState::default(), &none, &fb, &toggles, false, 0.0, now);
+        assert_eq!(bytes(&o), bytes(&full));
+        // L2 and R2 each have their own strength.
+        p.virtual_out.left_game_trigger_strength = 50;
+        let o = Composer::new().compose(&p, &InputState::default(), &none, &fb, &toggles, false, 0.0, now);
+        assert_eq!(o.left_trigger, ds_proto::TriggerEffect::Weapon { start: 2, end: 6, strength: 4 }.encode());
+        assert_eq!(o.right_trigger, game_r);
+        p.virtual_out.right_game_trigger_strength = 0;
+        let o = Composer::new().compose(&p, &InputState::default(), &none, &fb, &toggles, false, 0.0, now);
+        assert_eq!(o.right_trigger, ds_proto::trigger::OFF);
+        // A mod's effect and the profile's own effect stay as they are.
+        let shoot = ds_proto::TriggerEffect::Feedback { position: 1, strength: 8 };
+        let modded = crate::device::Overrides { left_trigger: Some(shoot.encode()), ..Default::default() };
+        let o = Composer::new().compose(&p, &InputState::default(), &modded, &fb, &toggles, false, 0.0, now);
+        assert_eq!(o.left_trigger, shoot.encode());
+        p.triggers.left = shoot.clone();
+        let o = Composer::new().compose(&p, &InputState::default(), &none, &crate::device::Feedback::default(), &toggles, false, 0.0, now);
+        assert_eq!(o.left_trigger, shoot.encode());
+    }
+
+    #[test]
+    fn trigger_held_has_hysteresis() {
+        assert!(!trigger_held(false, 0, 10));
+        assert!(trigger_held(false, 26, 10));
+        assert!(trigger_held(true, 18, 10));
+        assert!(!trigger_held(true, 17, 10));
+        // Out-of-range settings still work.
+        assert!(trigger_held(false, 3, 0));
+        assert!(!trigger_held(false, 200, 100));
+        assert!(trigger_held(false, 255, 100));
+    }
+
+    #[test]
     fn classic_rumble_always_off_keeps_the_reports() {
         // Off (the default), every report is what it was: rumble stays on
         // the stream while it runs, on the firmware's emulation otherwise.
@@ -836,5 +1091,55 @@ mod tests {
             }
             assert_eq!(bytes(&got), bytes(&want), "{ms}");
         }
+    }
+
+    #[test]
+    fn leave_to_game_marks_only_what_dsz_uses() {
+        let off = ds_proto::trigger::OFF;
+        let profile = OutputState { lightbar: [10, 20, 30], ..Default::default() };
+        // At connect (nothing sent yet) the first report is the full one,
+        // which also stops whatever an earlier app left running.
+        let mut first = profile;
+        leave_to_game(&mut first, None);
+        assert_eq!(first, profile);
+        // After that, idle motors and triggers are left to the game.
+        let mut idle = profile;
+        leave_to_game(&mut idle, Some(&first));
+        assert!(!idle.rumble_valid && !idle.left_trigger_valid && !idle.right_trigger_valid);
+        assert_eq!(idle.lightbar, [10, 20, 30], "the lights stay the profile's");
+        let mut again = profile;
+        leave_to_game(&mut again, Some(&idle));
+        assert_eq!(again, idle, "and stay left alone");
+        let mut b = [0u8; 100];
+        let r = idle.build(ds_proto::Connection::Usb, &mut b).to_vec();
+        assert_eq!(r[1] & 0x0F, 0, "no motor, haptics-select or trigger bits");
+        // DSZ's own rumble (test, mod, click) goes out marked, then one
+        // report with the motors marked at zero stops it, then unmarked.
+        let mut rumble = OutputState { rumble_left: 200, ..profile };
+        leave_to_game(&mut rumble, Some(&idle));
+        assert!(rumble.rumble_valid);
+        let mut stop = profile;
+        leave_to_game(&mut stop, Some(&rumble));
+        assert!(stop.rumble_valid && stop.rumble_left == 0 && stop.rumble_right == 0);
+        let mut after = profile;
+        leave_to_game(&mut after, Some(&stop));
+        assert!(!after.rumble_valid);
+        // The same for the profile's or a mod's trigger effect, per trigger.
+        let effect = [0x01, 0x05, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut own = OutputState { right_trigger: effect, ..profile };
+        leave_to_game(&mut own, Some(&idle));
+        assert!(own.right_trigger_valid && !own.left_trigger_valid);
+        let mut release = profile;
+        leave_to_game(&mut release, Some(&own));
+        assert!(release.right_trigger_valid && release.right_trigger == off);
+        assert!(!release.left_trigger_valid);
+        let mut done = profile;
+        leave_to_game(&mut done, Some(&release));
+        assert!(!done.right_trigger_valid);
+        // A virtual pad's reports never go through here; with the motors
+        // unmarked (haptics streaming) nothing needs releasing either.
+        let mut streaming = OutputState { rumble_valid: false, ..profile };
+        leave_to_game(&mut streaming, Some(&first));
+        assert!(!streaming.rumble_valid);
     }
 }

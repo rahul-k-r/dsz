@@ -21,13 +21,16 @@ enum AKind {
     Next,
     Prev,
     Gyro,
+    GyroEnabled,
     Touch,
     Run,
+    Text,
     Profile,
     HoldProfile,
     Gamepad,
     Xbox,
     TurnOff,
+    Battery,
     SwitchHold,
     SwitchNext,
     SwitchPrevious,
@@ -47,17 +50,20 @@ fn akind(a: &Action) -> AKind {
         Action::NextProfile => AKind::Next,
         Action::PreviousProfile => AKind::Prev,
         Action::ToggleGyroMouse => AKind::Gyro,
+        Action::ToggleGyroEnabled => AKind::GyroEnabled,
         Action::ToggleTouchpadMouse => AKind::Touch,
         Action::Run { .. } => AKind::Run,
+        Action::Text { .. } => AKind::Text,
         Action::Profile { .. } => AKind::Profile,
         Action::HoldProfile { .. } => AKind::HoldProfile,
         Action::Gamepad { .. } => AKind::Gamepad,
         Action::Xbox { .. } => AKind::Xbox,
         Action::TurnOffController => AKind::TurnOff,
+        Action::ShowBatteryOverlay { .. } => AKind::Battery,
     }
 }
 
-const KINDS: [(AKind, &str); 19] = [
+const KINDS: [(AKind, &str); 22] = [
     (AKind::SwitchHold, "App switcher: hold"),
     (AKind::SwitchNext, "App switcher: next"),
     (AKind::SwitchPrevious, "App switcher: previous"),
@@ -69,10 +75,13 @@ const KINDS: [(AKind, &str); 19] = [
     (AKind::ScrollUp, "Scroll up"),
     (AKind::ScrollDown, "Scroll down"),
     (AKind::Media, "Media key"),
+    (AKind::Text, "Type text"),
     (AKind::Next, "Next profile"),
     (AKind::Prev, "Previous profile"),
     (AKind::Gyro, "Toggle gyro"),
+    (AKind::GyroEnabled, "Enable / disable gyro"),
     (AKind::Touch, "Toggle touchpad mouse"),
+    (AKind::Battery, "Show battery overlay"),
     (AKind::Run, "Open a program / file"),
     (AKind::Profile, "Switch to profile"),
     (AKind::HoldProfile, "Use profile while held"),
@@ -271,9 +280,15 @@ impl App {
                                 AKind::Next => Action::NextProfile,
                                 AKind::Prev => Action::PreviousProfile,
                                 AKind::Gyro => Action::ToggleGyroMouse,
+                                AKind::GyroEnabled => Action::ToggleGyroEnabled,
                                 AKind::Touch => Action::ToggleTouchpadMouse,
                                 AKind::Run => Action::Run { path: String::new() },
+                                AKind::Text => Action::Text { text: String::new() },
                                 AKind::TurnOff => Action::TurnOffController,
+                                AKind::Battery => Action::ShowBatteryOverlay {
+                                    corner: Default::default(),
+                                    ms: crate::battery_overlay::DEFAULT_MS,
+                                },
                                 AKind::Profile => Action::Profile {
                                     name: profile_names.iter().find(|n| **n != p_name).cloned().unwrap_or_default(),
                                 },
@@ -424,9 +439,32 @@ impl App {
                                     }
                                 }
                             }
+                            Action::Text { text } => {
+                                ui.add(egui::TextEdit::singleline(text).hint_text(crate::i18n::tr("Text to type")).desired_width(220.0))
+                                    .on_hover_text(crate::i18n::tr("Typed once each time the mapping fires, into whichever window has focus. It's saved in the profile file as plain text."));
+                            }
+                            Action::ToggleGyroEnabled => {
+                                ui.label(RichText::new(crate::i18n::tr("keeps the activation rule")).size(12.0).color(MUTED))
+                                    .on_hover_text(crate::i18n::tr("Off keeps the gyro off, even while its activation button is held. On brings back the profile's gyro and its activation rule. Toggle gyro instead turns the gyro on all the time."));
+                            }
                             Action::TurnOffController => {
                                 ui.label(RichText::new(crate::i18n::tr("powers off over Bluetooth")).size(12.0).color(MUTED))
                                     .on_hover_text(crate::i18n::tr("Drops the Bluetooth link, which turns the controller off. Plugged in over USB, it stays on."));
+                            }
+                            Action::ShowBatteryOverlay { corner, ms } => {
+                                fit(ui, 130.0);
+                                egui::ComboBox::from_id_salt(("map-overlay-corner", i))
+                                    .width(130.0)
+                                    .selected_text(crate::i18n::tr(corner.label()))
+                                    .show_ui(ui, |ui| {
+                                        for c in crate::settings::OverlayCorner::ALL {
+                                            ui.selectable_value(corner, c, crate::i18n::tr(c.label()));
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(crate::i18n::tr("Not over games in exclusive fullscreen; borderless and windowed work"));
+                                fit(ui, 220.0);
+                                ui.add(egui::Slider::new(ms, crate::battery_overlay::MIN_MS..=crate::battery_overlay::MAX_MS).step_by(100.0).suffix(" ms").text(crate::i18n::tr("show for")));
                             }
                             _ => {}
                         }
@@ -500,6 +538,9 @@ impl App {
                         if m.mode == HoldStyle::Turbo && !held {
                             fit(ui, 260.0);
                             ui.add(egui::Slider::new(&mut m.turbo_ms, 30..=1000).suffix(" ms").text(crate::i18n::tr("interval")));
+                            fit(ui, 260.0);
+                            ui.add(egui::Slider::new(&mut m.turbo_variation_ms, 0..=200).suffix(" ms").text(crate::i18n::tr("variation ±")))
+                                .on_hover_text(crate::i18n::tr("Each press comes a little earlier or later, by up to this much. 0 keeps the exact interval."));
                         }
                         match m.gesture {
                             Gesture::LongPress => {
@@ -525,7 +566,7 @@ impl App {
                         };
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(crate::i18n::tr(message)).color(WARN).size(12.0));
-                            if let Some(j) = other { muted(ui, &crate::localized_format!("See mapping {}", "Veja o mapeamento {}", "Ver asignación {}", j + 1)); }
+                            if let Some(j) = other { muted(ui, &crate::localized_format!("See mapping {}", "Veja o mapeamento {}", "Ver asignación {}", "See mapping {}", j + 1)); }
                         });
                     }
                 });

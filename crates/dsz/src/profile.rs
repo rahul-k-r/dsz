@@ -149,6 +149,24 @@ impl Default for Lighting {
 pub struct Triggers {
     pub left: TriggerEffect,
     pub right: TriggerEffect,
+    /// L2's effect plays only while R2 is held, and R2's only while L2 is
+    /// (issue 62), as games that aim with one trigger and shoot with the
+    /// other do, so menus don't fight back. Only the profile's own effect
+    /// waits; a game's or a mod's plays as sent. Off: always, as before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub left_needs_r2: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub right_needs_l2: bool,
+    /// How far the other trigger has to be pulled to count as held, in
+    /// percent of its travel.
+    #[serde(skip_serializing_if = "is_default_hold_at")]
+    pub hold_at: u8,
+}
+
+pub const DEFAULT_HOLD_AT: u8 = 10;
+
+fn is_default_hold_at(v: &u8) -> bool {
+    *v == DEFAULT_HOLD_AT
 }
 
 impl Default for Triggers {
@@ -156,6 +174,9 @@ impl Default for Triggers {
         Triggers {
             left: TriggerEffect::Off,
             right: TriggerEffect::Off,
+            left_needs_r2: false,
+            right_needs_l2: false,
+            hold_at: DEFAULT_HOLD_AT,
         }
     }
 }
@@ -224,6 +245,9 @@ impl SpeakerAmp {
     }
 }
 
+/// Buffer length for sound streamed to a Bluetooth DualSense: PC audio
+/// (`prime_windows`) and a game's audio through the virtual DualSense
+/// (`haptics::game`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Latency {
     Short,
@@ -668,9 +692,17 @@ pub enum Action {
     NextProfile,
     PreviousProfile,
     ToggleGyroMouse,
+    /// Turn the gyro off whatever the activation rule, or back to the
+    /// profile's own rule. Unlike `ToggleGyroMouse`, whose "on" means
+    /// always on, this keeps the rule (hold, toggle, touch) in charge.
+    ToggleGyroEnabled,
     ToggleTouchpadMouse,
     Run {
         path: String,
+    },
+    /// Type a line of text, as if typed on the keyboard, once per gesture.
+    Text {
+        text: String,
     },
     /// Switch this controller to a named profile.
     Profile {
@@ -704,6 +736,18 @@ pub enum Action {
     /// Drop the Bluetooth link, which powers the controller off. A controller
     /// plugged in over USB stays on.
     TurnOffController,
+    /// Show the battery overlay (see `battery_overlay`) in a screen corner
+    /// for a few seconds.
+    ShowBatteryOverlay {
+        #[serde(default)]
+        corner: crate::settings::OverlayCorner,
+        #[serde(default = "overlay_ms")]
+        ms: u32,
+    },
+}
+
+fn overlay_ms() -> u32 {
+    crate::battery_overlay::DEFAULT_MS
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -829,6 +873,10 @@ pub struct Mapping {
     pub mode: HoldStyle,
     pub action: Action,
     pub turbo_ms: u32,
+    /// Turbo only: each interval comes out up to this much shorter or
+    /// longer, at random, so the presses don't land like a metronome.
+    /// 0 (the default) keeps every interval exactly `turbo_ms`.
+    pub turbo_variation_ms: u32,
     pub long_ms: u32,
     pub double_ms: u32,
 }
@@ -855,6 +903,7 @@ impl Default for Mapping {
             mode: HoldStyle::Hold,
             action: Action::None,
             turbo_ms: 80,
+            turbo_variation_ms: 0,
             long_ms: 500,
             double_ms: 400,
         }
@@ -980,6 +1029,12 @@ pub struct VirtualOutput {
     pub game_rumble: bool,
     /// Adaptive-trigger effects the game sends to the virtual DualSense.
     pub game_triggers: bool,
+    /// Strength of the game's L2 and R2 effects in percent, 0..=100
+    /// (issue 66); 100 passes them through untouched and isn't saved.
+    #[serde(skip_serializing_if = "is_full_strength")]
+    pub left_game_trigger_strength: u8,
+    #[serde(skip_serializing_if = "is_full_strength")]
+    pub right_game_trigger_strength: u8,
     /// Lightbar, player, and mute LEDs the game sends.
     pub game_leds: bool,
     /// Game haptics: the virtual DualSense's actuator channels.
@@ -1002,6 +1057,10 @@ pub struct VirtualOutput {
     pub touch_passthrough: bool,
 }
 
+fn is_full_strength(v: &u8) -> bool {
+    *v == 100
+}
+
 impl Default for VirtualOutput {
     fn default() -> Self {
         VirtualOutput {
@@ -1009,6 +1068,8 @@ impl Default for VirtualOutput {
             hide_physical: true,
             game_rumble: true,
             game_triggers: true,
+            left_game_trigger_strength: 100,
+            right_game_trigger_strength: 100,
             game_leds: false,
             game_haptics: true,
             game_haptics_level: 100,
@@ -1320,7 +1381,7 @@ impl ProfileStore {
     pub fn import(&self, path: &Path) -> Result<String, String> {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let mut p: Profile = serde_json::from_str(text.trim_start_matches(crate::settings::BOM))
-            .map_err(|e| crate::localized_format!("Not a profile: {e}", "Não é um perfil: {e}", "No es un perfil: {e}"))?;
+            .map_err(|e| crate::localized_format!("Not a profile: {e}", "Não é um perfil: {e}", "No es un perfil: {e}", "不是配置文件：{e}"))?;
         if p.name.trim().is_empty() {
             p.name = path
                 .file_stem()
@@ -1387,6 +1448,56 @@ mod tests {
     }
 
     #[test]
+    fn trigger_conditions_are_off_and_left_out_until_turned_on() {
+        let p: Profile = serde_json::from_str(
+            r#"{"name":"Old","triggers":{"left":{"type":"off"},"right":{"type":"feedback","position":2,"strength":5}}}"#,
+        )
+        .unwrap();
+        assert!(!p.triggers.left_needs_r2 && !p.triggers.right_needs_l2);
+        assert_eq!(p.triggers.hold_at, DEFAULT_HOLD_AT);
+        assert_eq!(
+            p.triggers.right,
+            TriggerEffect::Feedback {
+                position: 2,
+                strength: 5
+            }
+        );
+        for p in Profile::starter_set() {
+            assert!(!p.triggers.left_needs_r2 && !p.triggers.right_needs_l2, "{}", p.name);
+            let json = serde_json::to_string(&p).unwrap();
+            for field in ["left_needs_r2", "right_needs_l2", "hold_at"] {
+                assert!(!json.contains(field), "{} {field}", p.name);
+            }
+        }
+        let mut on = Profile::default();
+        on.triggers.right_needs_l2 = true;
+        on.triggers.hold_at = 25;
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(json.contains(r#""right_needs_l2":true"#) && json.contains(r#""hold_at":25"#));
+        assert_eq!(serde_json::from_str::<Profile>(&json).unwrap(), on);
+    }
+
+    #[test]
+    fn game_trigger_strength_is_full_and_left_out_until_changed() {
+        let p: Profile =
+            serde_json::from_str(r#"{"name":"Old","virtual":{"kind":"DualSense","game_triggers":true}}"#).unwrap();
+        assert_eq!(p.virtual_out.left_game_trigger_strength, 100);
+        assert_eq!(p.virtual_out.right_game_trigger_strength, 100);
+        for p in Profile::starter_set() {
+            assert_eq!(p.virtual_out.left_game_trigger_strength, 100, "{}", p.name);
+            assert_eq!(p.virtual_out.right_game_trigger_strength, 100, "{}", p.name);
+            let json = serde_json::to_string(&p).unwrap();
+            assert!(!json.contains("game_trigger_strength"), "{}", p.name);
+        }
+        let mut on = Profile::default();
+        on.virtual_out.right_game_trigger_strength = 60;
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(json.contains(r#""right_game_trigger_strength":60"#));
+        assert!(!json.contains("left_game_trigger_strength"));
+        assert_eq!(serde_json::from_str::<Profile>(&json).unwrap(), on);
+    }
+
+    #[test]
     fn classic_rumble_always_is_off_and_left_out_until_turned_on() {
         let p: Profile =
             serde_json::from_str(r#"{"name":"Old","rumble":{"power_reduction":2,"enhanced":false}}"#).unwrap();
@@ -1402,6 +1513,16 @@ mod tests {
         let json = serde_json::to_string(&on).unwrap();
         assert!(json.contains(r#""always_classic":true"#));
         assert_eq!(serde_json::from_str::<Profile>(&json).unwrap(), on);
+    }
+
+    #[test]
+    fn older_mappings_load_without_turbo_variation() {
+        let m: Mapping = serde_json::from_str(r#"{"button":"Cross","mode":"Turbo","turbo_ms":120}"#).unwrap();
+        assert_eq!((m.mode, m.turbo_ms, m.turbo_variation_ms), (HoldStyle::Turbo, 120, 0));
+        assert_eq!(Mapping::default().turbo_variation_ms, 0);
+        for p in Profile::starter_set() {
+            assert!(p.mappings.iter().all(|m| m.turbo_variation_ms == 0), "{}", p.name);
+        }
     }
 
     #[test]
@@ -1593,6 +1714,33 @@ mod tests {
         .unwrap();
         assert_eq!(p.mappings[0].action, Action::TurnOffController);
         assert_eq!(p.mappings[0].button, Button::Cross);
+    }
+
+    #[test]
+    fn gyro_enable_action_round_trips_and_old_profiles_load_unchanged() {
+        let a = Action::ToggleGyroEnabled;
+        let j = serde_json::to_string(&a).unwrap();
+        assert_eq!(j, r#"{"kind":"toggle_gyro_enabled"}"#);
+        assert_eq!(serde_json::from_str::<Action>(&j).unwrap(), a);
+        // A profile saved before it, with Toggle gyro, loads and saves as it did.
+        let old = r#"{"name":"old","gyro":{"mode":"Mouse","activation":{"WhileHeld":"L2"}},"mappings":[{"button":"Triangle","action":{"kind":"toggle_gyro_mouse"}}]}"#;
+        let p: Profile = serde_json::from_str(old).unwrap();
+        assert_eq!(p.mappings[0].action, Action::ToggleGyroMouse);
+        assert_eq!(p.gyro.activation, GyroActivation::WhileHeld(Button::L2));
+        let saved = serde_json::to_string(&p).unwrap();
+        assert!(!saved.contains("toggle_gyro_enabled"));
+        assert!(saved.contains(r#""kind":"toggle_gyro_mouse""#));
+        assert_eq!(serde_json::from_str::<Profile>(&saved).unwrap(), p);
+        let d = serde_json::to_string(&Profile::default()).unwrap();
+        assert!(!d.contains("toggle_gyro_enabled"));
+    }
+
+    #[test]
+    fn text_action_round_trips() {
+        let a = Action::Text { text: "Hi there!".into() };
+        let j = serde_json::to_string(&a).unwrap();
+        assert_eq!(j, r#"{"kind":"text","text":"Hi there!"}"#);
+        assert_eq!(serde_json::from_str::<Action>(&j).unwrap(), a);
     }
 
     #[test]

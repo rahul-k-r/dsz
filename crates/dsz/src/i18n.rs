@@ -1,11 +1,9 @@
 //! Display-only localization. Profile identifiers, protocol strings, CLI page
 //! keys and user-supplied names never depend on the interface language.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    OnceLock,
-};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+include!(concat!(env!("OUT_DIR"), "/i18n_table.rs"));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
@@ -16,22 +14,23 @@ pub enum Language {
     PortugueseBrazil,
     #[serde(rename = "es")]
     Spanish,
+    #[serde(rename = "zh-CN")]
+    ChineseSimplified,
 }
 
 impl Language {
-    pub const ALL: [Self; 3] = [Self::English, Self::PortugueseBrazil, Self::Spanish];
+    pub const ALL: [Self; 4] = [Self::English, Self::PortugueseBrazil, Self::Spanish, Self::ChineseSimplified];
     pub fn label(self) -> &'static str {
         match self {
             Self::English => "English",
             Self::PortugueseBrazil => "Português (Brasil)",
             Self::Spanish => "Español",
+            Self::ChineseSimplified => "简体中文",
         }
     }
 }
 
 static LANGUAGE: AtomicU8 = AtomicU8::new(0);
-static PORTUGUESE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-static SPANISH: OnceLock<BTreeMap<String, String>> = OnceLock::new();
 
 pub fn set_language(language: Language) {
     LANGUAGE.store(
@@ -39,6 +38,7 @@ pub fn set_language(language: Language) {
             Language::English => 0,
             Language::PortugueseBrazil => 1,
             Language::Spanish => 2,
+            Language::ChineseSimplified => 3,
         },
         Ordering::Relaxed,
     );
@@ -47,36 +47,40 @@ pub fn language() -> Language {
     match LANGUAGE.load(Ordering::Relaxed) {
         1 => Language::PortugueseBrazil,
         2 => Language::Spanish,
+        3 => Language::ChineseSimplified,
         _ => Language::English,
     }
 }
-fn catalog(language: Language) -> Option<&'static BTreeMap<String, String>> {
-    let (cache, json) = match language {
-        Language::English => return None,
-        Language::PortugueseBrazil => (&PORTUGUESE, include_str!("../locales/pt-BR.json")),
-        Language::Spanish => (&SPANISH, include_str!("../locales/es.json")),
-    };
-    Some(cache.get_or_init(|| serde_json::from_str(json).expect("bundled translation catalog")))
-}
 pub fn translate(language: Language, english: &str) -> &str {
-    catalog(language)
-        .and_then(|c| c.get(english))
-        .map(String::as_str)
+    let table = match language {
+        Language::English => return english,
+        Language::PortugueseBrazil => PT_BR,
+        Language::Spanish => ES,
+        Language::ChineseSimplified => ZH_CN,
+    };
+    KEYS.binary_search(&english)
+        .map(|i| table[i])
         .unwrap_or(english)
 }
 pub fn tr(english: &str) -> &str {
     translate(language(), english)
 }
 
+#[inline(never)]
+pub fn fmt(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Format literals stay at the call site so Rust checks arguments,
 /// formatting specifiers and implicit named captures in every language.
 #[macro_export]
 macro_rules! localized_format {
-    ($english:literal, $portuguese:literal, $spanish:literal $($args:tt)*) => {
+    ($english:literal, $portuguese:literal, $spanish:literal, $chinese:literal $($args:tt)*) => {
         match $crate::i18n::language() {
-            $crate::i18n::Language::PortugueseBrazil => format!($portuguese $($args)*),
-            $crate::i18n::Language::Spanish => format!($spanish $($args)*),
-            $crate::i18n::Language::English => format!($english $($args)*),
+            $crate::i18n::Language::PortugueseBrazil => $crate::i18n::fmt(format_args!($portuguese $($args)*)),
+            $crate::i18n::Language::Spanish => $crate::i18n::fmt(format_args!($spanish $($args)*)),
+            $crate::i18n::Language::ChineseSimplified => $crate::i18n::fmt(format_args!($chinese $($args)*)),
+            $crate::i18n::Language::English => $crate::i18n::fmt(format_args!($english $($args)*)),
         }
     };
 }
@@ -84,6 +88,17 @@ macro_rules! localized_format {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    fn catalog(language: Language) -> Option<BTreeMap<String, String>> {
+        let json = match language {
+            Language::English => return None,
+            Language::PortugueseBrazil => include_str!("../locales/pt-BR.json"),
+            Language::Spanish => include_str!("../locales/es.json"),
+            Language::ChineseSimplified => include_str!("../locales/zh-CN.json"),
+        };
+        Some(serde_json::from_str(json).expect("bundled translation catalog"))
+    }
     #[test]
     fn english_is_preserved_and_missing_strings_fall_back() {
         assert_eq!(translate(Language::English, "Settings"), "Settings");
@@ -97,12 +112,14 @@ mod tests {
         );
         assert_eq!(translate(Language::Spanish, "Settings"), "Configuración");
         assert_eq!(translate(Language::Spanish, "user supplied profile"), "user supplied profile");
+        assert_eq!(translate(Language::ChineseSimplified, "Settings"), "设置");
+        assert_eq!(translate(Language::ChineseSimplified, "user supplied profile"), "user supplied profile");
         let legacy: crate::settings::Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.language, Language::English);
     }
     #[test]
     fn language_round_trips_without_renaming_profiles() {
-        for (id, language) in [("en", Language::English), ("pt-BR", Language::PortugueseBrazil), ("es", Language::Spanish)] {
+        for (id, language) in [("en", Language::English), ("pt-BR", Language::PortugueseBrazil), ("es", Language::Spanish), ("zh-CN", Language::ChineseSimplified)] {
             let value = format!(r#"{{"language":"{id}","default_profile":"My English Profile"}}"#);
             let s: crate::settings::Settings = serde_json::from_str(&value).unwrap();
             assert_eq!(s.language, language);
@@ -135,10 +152,13 @@ mod tests {
         let spanish = catalog(Language::Spanish).unwrap();
         assert!(spanish.len() > 650);
         assert_eq!(portuguese.keys().collect::<Vec<_>>(), spanish.keys().collect::<Vec<_>>());
-        for language in [Language::PortugueseBrazil, Language::Spanish] {
+        let chinese = catalog(Language::ChineseSimplified).unwrap();
+        assert_eq!(portuguese.keys().collect::<Vec<_>>(), chinese.keys().collect::<Vec<_>>());
+        for language in [Language::PortugueseBrazil, Language::Spanish, Language::ChineseSimplified] {
             for (english, translated) in catalog(language).unwrap() {
                 assert!(!translated.trim().is_empty(), "{english}");
-                assert_eq!(placeholders(english), placeholders(translated), "{language:?}: {english}");
+                assert_eq!(placeholders(&english), placeholders(&translated), "{language:?}: {english}");
+                assert_eq!(translate(language, &english), translated, "{language:?}: {english}");
             }
         }
     }
@@ -154,7 +174,7 @@ mod tests {
             }
             names.push(name);
         }
-        for language in [Language::PortugueseBrazil, Language::Spanish] {
+        for language in [Language::PortugueseBrazil, Language::Spanish, Language::ChineseSimplified] {
             for name in &names {
                 assert!(catalog(language).unwrap().contains_key(name), "{language:?}: {name}");
             }
@@ -211,7 +231,7 @@ mod tests {
             for call in file.split("crate::i18n::tr(").skip(1) {
                 if call.trim_start().starts_with('"') {
                     let (english, _) = literal(call);
-                    for language in [Language::PortugueseBrazil, Language::Spanish] {
+                    for language in [Language::PortugueseBrazil, Language::Spanish, Language::ChineseSimplified] {
                         assert!(catalog(language).unwrap().contains_key(&english), "{language:?}: {english}");
                     }
                 }
@@ -219,9 +239,11 @@ mod tests {
             for call in file.split("crate::localized_format!(").skip(1) {
                 let (english, rest) = literal(call);
                 let (portuguese, rest) = literal(rest);
-                let (spanish, _) = literal(rest);
-                assert_eq!(catalog(Language::PortugueseBrazil).unwrap().get(&english), Some(&portuguese), "{english}");
-                assert_eq!(catalog(Language::Spanish).unwrap().get(&english), Some(&spanish), "{english}");
+                let (spanish, rest) = literal(rest);
+                let (chinese, _) = literal(rest);
+                assert_eq!(translate(Language::PortugueseBrazil, &english), portuguese, "{english}");
+                assert_eq!(translate(Language::Spanish, &english), spanish, "{english}");
+                assert_eq!(translate(Language::ChineseSimplified, &english), chinese, "{english}");
                 checked += 1;
             }
         }
