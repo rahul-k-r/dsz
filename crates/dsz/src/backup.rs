@@ -199,10 +199,16 @@ pub fn restore(engine: &Engine, b: &Backup) -> Result<PathBuf, String> {
     keep_learned(&mut s, &engine.settings.read());
     // Windows' startup entry lives outside settings.json; follow the
     // backup only when it can be changed.
-    let was_auto = engine.settings.read().start_with_windows;
-    if s.start_with_windows != was_auto && !crate::platform::set_autostart(s.start_with_windows) {
+    let (was_auto, was_admin) = {
+        let settings = engine.settings.read();
+        (settings.start_with_windows, settings.run_as_admin)
+    };
+    if (s.start_with_windows != was_auto || (s.start_with_windows && s.run_as_admin != was_admin))
+        && !crate::platform::set_autostart(s.start_with_windows, s.run_as_admin)
+    {
         log::warn!("backup: couldn't change the startup entry; keeping it as it was");
         s.start_with_windows = was_auto;
+        s.run_as_admin = was_admin;
     }
     engine.profiles.replace_all(b.profiles.clone());
     if !engine.profiles.exists(&s.default_profile) {

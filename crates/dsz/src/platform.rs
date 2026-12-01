@@ -209,7 +209,60 @@ pub fn bt_disconnect(mac: &str) -> bool {
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const APP_VALUE: &str = "DSZ";
 
-pub fn set_autostart(on: bool) -> bool {
+pub fn set_autostart(on: bool, admin: bool) -> bool {
+    if on && admin {
+        if !is_elevated() || !configure_logon_task(true) {
+            return false;
+        }
+        if set_user_autostart(false) {
+            return true;
+        }
+        configure_logon_task(false);
+        return false;
+    }
+    if !configure_logon_task(false) {
+        return false;
+    }
+    set_user_autostart(on)
+}
+
+fn configure_logon_task(enable: bool) -> bool {
+    use std::os::windows::process::CommandExt;
+
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(system_root) = std::env::var_os("SystemRoot") else { return false };
+    let powershell = std::path::PathBuf::from(system_root)
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    // The executable path is passed as data so spaces and shell characters are preserved.
+    let script = r#"
+        $ErrorActionPreference = 'Stop'
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $name = "DSZ logon $sid"
+        if ($env:DSZ_TASK_ENABLE -eq '1') {
+            $action = New-ScheduledTaskAction -Execute $env:DSZ_TASK_EXE -Argument '--minimized --logon-task'
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $sid
+            $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Highest
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+            Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+        } elseif (Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -CEQ $name) {
+            Unregister-ScheduledTask -TaskName $name -Confirm:$false
+        }
+    "#;
+    std::process::Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("DSZ_TASK_EXE", exe)
+        .env("DSZ_TASK_ENABLE", if enable { "1" } else { "0" })
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()
+        .is_ok_and(|result| {
+            if !result.status.success() {
+                log::warn!("startup task: {}", String::from_utf8_lossy(&result.stderr).trim());
+            }
+            result.status.success()
+        })
+}
+
+fn set_user_autostart(on: bool) -> bool {
     unsafe {
         let key = wide(RUN_KEY);
         let name = wide(APP_VALUE);

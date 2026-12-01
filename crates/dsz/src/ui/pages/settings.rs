@@ -52,7 +52,9 @@ impl App {
                         crate::i18n::tr("Runs quietly in the tray after sign-in"),
                         &mut auto,
                     ) {
-                        if crate::platform::set_autostart(auto) {
+                        let needs_elevation = auto && s.run_as_admin && !crate::platform::is_elevated();
+                        if crate::platform::set_autostart(auto, s.run_as_admin && !needs_elevation) {
+                            restart_admin |= needs_elevation;
                             s.start_with_windows = auto;
                             changed = true;
                         } else {
@@ -69,15 +71,21 @@ impl App {
                     if toggle_row(
                         ui,
                         crate::i18n::tr("Run as administrator"),
-                        crate::i18n::tr("Lets mappings press keys and type in programs that run as administrator, like some game launchers. Windows asks each time DSZ starts"),
+                        crate::i18n::tr("Lets mappings reach elevated games. With Start with Windows on, DSZ starts elevated after sign-in."),
                         &mut admin,
                     ) {
-                        s.run_as_admin = admin;
-                        changed = true;
-                        if admin && !crate::platform::is_elevated() {
-                            restart_admin = true;
-                        } else if !admin && crate::platform::is_elevated() {
-                            engine.toast(crate::i18n::tr("DSZ runs without administrator rights from its next start"));
+                        if s.start_with_windows && (crate::platform::is_elevated() || !admin)
+                            && !crate::platform::set_autostart(true, admin)
+                        {
+                            engine.warn_toast(crate::i18n::tr("Couldn't change the startup entry"));
+                        } else {
+                            s.run_as_admin = admin;
+                            changed = true;
+                            if admin && !crate::platform::is_elevated() {
+                                restart_admin = true;
+                            } else if !admin && crate::platform::is_elevated() {
+                                engine.toast(crate::i18n::tr("DSZ runs without administrator rights from its next start"));
+                            }
                         }
                     }
                     changed |= toggle_row(

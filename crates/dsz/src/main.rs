@@ -94,6 +94,14 @@ fn main() {
     let engine = engine::Engine::new(data);
     if !snapshot {
         engine.start();
+        if !args.iter().any(|arg| arg == "--logon-task") && platform::is_elevated() {
+            let settings = engine.settings.read();
+            if settings.start_with_windows && settings.run_as_admin
+                && !platform::set_autostart(true, true)
+            {
+                engine.warn_toast(crate::i18n::tr("Couldn't change the startup entry"));
+            }
+        }
     }
     if updated {
         engine.toast(crate::localized_format!("Updated to DSZ {}", "Atualizado para DSZ {}", "Actualizado a DSZ {}", "已更新到 DSZ {}", env!("CARGO_PKG_VERSION")));
