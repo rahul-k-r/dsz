@@ -164,10 +164,10 @@ pub fn profile_player_leds(l: &crate::profile::Lighting, input: &InputState) -> 
         PlayerLeds::Custom(mask) => mask & 0x1F,
         PlayerLeds::Off => 0,
         PlayerLeds::Battery => {
-            // Five lights, each worth 20 %, rounded to the nearest light
-            // (at least one), filled from the left like a gauge.
-            let n = ((input.battery_percent.min(100) as u32 + 10) / 20).clamp(1, 5);
-            (1u8 << n) - 1
+            // Use standard player patterns because some controllers light
+            // all five LEDs for unsupported consecutive masks.
+            let n = ((input.battery_percent.min(100) + 10) / 20).clamp(1, 5);
+            player_pattern(n)
         }
     }
 }
@@ -545,11 +545,14 @@ mod tests {
             };
             profile_player_leds(&l, &input)
         };
-        assert_eq!(leds(0), 0x01);
-        assert_eq!(leds(29), 0x01);
-        assert_eq!(leds(30), 0x03);
-        assert_eq!(leds(50), 0x07);
-        assert_eq!(leds(89), 0x0F);
+        assert_eq!(leds(0), 0x04);
+        assert_eq!(leds(29), 0x04);
+        assert_eq!(leds(30), 0x0A);
+        assert_eq!(leds(50), 0x15);
+        assert_eq!(leds(60), 0x15);
+        assert_eq!(leds(69), 0x15);
+        assert_eq!(leds(70), 0x1B);
+        assert_eq!(leds(89), 0x1B);
         assert_eq!(leds(90), 0x1F);
         assert_eq!(leds(100), 0x1F);
     }
