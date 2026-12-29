@@ -761,6 +761,91 @@ struct MapRt {
     mute_latch: u32,
 }
 
+/// One physical button's deferred game input. Touchpad zones share one button.
+#[derive(Default, Clone, Copy)]
+struct DeferredGesture {
+    pending: bool,
+    owns_press: bool,
+    consumed: bool,
+    forwarded: bool,
+    double_deadline: Option<Instant>,
+    forward_after: Option<Instant>,
+    waiting_tap: Option<Instant>,
+    replay_until: Option<Instant>,
+    replay_gap_until: Option<Instant>,
+    queued_taps: u32,
+}
+
+impl DeferredGesture {
+    fn update(&mut self, down: bool, was: bool, candidate: bool, double_ms: u32,
+        forward_ms: Option<u32>, consumed: bool, other_input: bool, now: Instant) -> (bool, bool) {
+        if self.waiting_tap.is_some_and(|deadline| now > deadline) {
+            self.waiting_tap = None;
+            self.queued_taps += 1;
+        }
+        if down && !was {
+            self.pending = candidate;
+            self.owns_press = candidate;
+            self.consumed = false;
+            self.forwarded = false;
+            self.double_deadline = (double_ms != 0).then(|| now + Duration::from_millis(double_ms as u64));
+            self.forward_after = forward_ms.map(|ms| now + Duration::from_millis(ms as u64));
+        }
+        if down && consumed {
+            // A second press used by another mapping cannot complete the
+            // pending double tap, even when this press has no deferred binding.
+            self.waiting_tap = None;
+        }
+        if down && self.pending {
+            self.consumed |= consumed;
+            if self.consumed {
+                self.waiting_tap = None;
+                self.replay_until = None;
+                self.queued_taps = 0;
+            } else if self.forward_after.is_some_and(|deadline| now > deadline) {
+                self.forwarded = true;
+            }
+        }
+        if !down && was && self.pending {
+            if !self.consumed && !consumed && !self.forwarded {
+                if let Some(deadline) = self.double_deadline.filter(|deadline| now <= *deadline) {
+                    if self.waiting_tap.is_some() {
+                        self.queued_taps += 1;
+                    }
+                    self.waiting_tap = Some(deadline);
+                } else {
+                    self.queued_taps += 1;
+                }
+            }
+            self.pending = false;
+            self.forwarded = false;
+        }
+        // Keep independently replayed clicks separated by a released report.
+        if self.replay_until.is_some_and(|until| now >= until) {
+            self.replay_until = None;
+            self.replay_gap_until = Some(now + Duration::from_millis(20));
+        }
+        if self.queued_taps != 0 && self.replay_until.is_none()
+            && !self.replay_gap_until.is_some_and(|until| now < until)
+            && (!down || self.pending) && !self.forwarded && !consumed && !other_input
+        {
+            self.queued_taps -= 1;
+            self.replay_until = Some(now + Duration::from_millis(50));
+        }
+        (down && self.pending && (!self.forwarded || self.consumed),
+            self.replay_until.is_some_and(|until| now < until))
+    }
+}
+
+fn deferred_mapping(m: &Mapping) -> bool {
+    m.enabled && m.mute && m.gesture != Gesture::Press
+        && !matches!(m.action, Action::None | Action::AppSwitcherHold)
+}
+
+fn physical_button(button: Button) -> Button {
+    if button.is_touchpad_zone() { Button::Touchpad } else { button }
+}
+
 /// How long a turbo press stays down, or up, before the next change. Without
 /// variation, half the interval, as it always was. With it, each half moves
 /// by up to half the variation, so each interval moves by up to all of it.
@@ -1083,6 +1168,7 @@ pub struct Pipeline {
     overlay_hide: u32,
     /// Touchpad zone held on the previous report, if the click was placed.
     touch_zone: Option<Button>,
+    deferred_gestures: [DeferredGesture; Button::ALL.len()],
     /// Buttons a held profile hid from the game; each stays hidden until it
     /// is let go, also after the hold ends, like a muted combo.
     held_hide: u32,
@@ -1112,6 +1198,7 @@ impl Pipeline {
             to_gamebar: false,
             overlay_hide: 0,
             touch_zone: None,
+            deferred_gestures: Default::default(),
             held_hide: 0,
             overlay: None,
             low_battery: Default::default(),
@@ -1148,6 +1235,7 @@ impl Pipeline {
     pub fn release_all(&mut self) {
         self.switcher.arm(0, sim::key);
         self.modifiers = Default::default();
+        self.deferred_gestures = Default::default();
         self.touch.release();
         for s in self.sticks.iter_mut() {
             s.release();
@@ -1441,7 +1529,38 @@ impl Pipeline {
         now: Instant,
     ) -> (u32, u32, u32) {
         let modifier = self.modifiers.update(&profile.modifiers, &profile.mappings, s.buttons.0, now);
-        let mut suppress = modifier.suppress;
+        let mut candidate = 0u32;
+        let mut double_ms = [0u32; Button::ALL.len()];
+        let mut deferred_bits = 0u32;
+        let mut long_bits = 0u32;
+        for m in profile.mappings.iter().filter(|m| deferred_mapping(m)) {
+            let physical = physical_button(m.button);
+            deferred_bits |= physical.bit();
+            if m.buttons().all(|button| s.buttons.has(button)) {
+                candidate |= physical.bit();
+                if m.gesture == Gesture::DoubleTap {
+                    double_ms[physical as usize] = double_ms[physical as usize].max(m.double_ms.clamp(100, 1000));
+                } else {
+                    long_bits |= physical.bit();
+                }
+            }
+        }
+        // A deferred gesture owns replay for its physical button. Timed
+        // modifiers still arbitrate combos, but must not replay a second tap.
+        let mut owned = 0u32;
+        for button in Button::ALL {
+            let state = &self.deferred_gestures[button as usize];
+            let rising = s.buttons.has(button) && !prev.buttons.has(button);
+            let owns_press = if rising { candidate & button.bit() != 0 } else { state.owns_press };
+            if owns_press {
+                owned |= button.bit();
+            }
+        }
+        let dedicated = profile.modifiers.iter()
+            .filter(|rule| rule.mode == crate::mapping::ModifierMode::Dedicated)
+            .fold(0, |bits, rule| bits | physical_button(rule.button).bit());
+        let mut suppress = 0u32;
+        let mut gesture_fired = 0u32;
         let effective = (s.buttons.0 & !modifier.suppress) | modifier.inject;
         let armed = profile.mappings.iter().filter(|m| m.enabled && m.action == Action::AppSwitcherHold
             && m.buttons().all(|b| s.buttons.has(b))).flat_map(|m| m.buttons()).fold(0, |bits, b| bits | b.bit());
@@ -1449,6 +1568,7 @@ impl Pipeline {
         // Buttons inside a combo that is held right now: their solo long
         // presses and double taps don't fire.
         let mut in_combo = 0u32;
+        let mut consuming_combo = 0u32;
         for m in profile
             .mappings
             .iter()
@@ -1456,7 +1576,10 @@ impl Pipeline {
         {
             if m.buttons().all(|b| s.buttons.has(b)) {
                 for b in m.buttons() {
-                    in_combo |= b.bit();
+                    in_combo |= b.bit() | physical_button(b).bit();
+                    if !deferred_mapping(m) || b != m.button {
+                        consuming_combo |= physical_button(b).bit();
+                    }
                 }
             }
         }
@@ -1472,7 +1595,7 @@ impl Pipeline {
                 continue;
             }
             let combo = m.is_combo();
-            let delayed_solo = !combo && profile.modifiers.iter().any(|r| r.button == m.button)
+            let delayed_solo = !combo && m.gesture == Gesture::Press && profile.modifiers.iter().any(|r| r.button == m.button)
                 && m.action != Action::AppSwitcherHold;
             let down = if delayed_solo { effective & m.button.bit() != 0 } else { m.buttons().all(|b| s.buttons.has(b)) };
             let was = if delayed_solo { rt.modifier_down } else { m.buttons().all(|b| prev.buttons.has(b)) };
@@ -1480,7 +1603,7 @@ impl Pipeline {
             let pressed = down && !was;
             let released = !down && was;
 
-            if m.mute && m.action != Action::AppSwitcherHold {
+            if m.mute && m.action != Action::AppSwitcherHold && !deferred_mapping(m) {
                 if !combo {
                     if m.button.is_touchpad_zone() {
                         // The game has one touchpad button. Hiding a zone
@@ -1500,7 +1623,7 @@ impl Pipeline {
                     }
                 }
             }
-            if combo {
+            if combo || deferred_mapping(m) {
                 rt.mute_latch &= s.buttons.0;
                 suppress |= rt.mute_latch;
             }
@@ -1510,9 +1633,12 @@ impl Pipeline {
             let switch_prefix = crate::mapping::navigation_session(profile, m);
             if matches!(m.action, Action::AppSwitcherNext | Action::AppSwitcherPrevious)
                 && switch_prefix.is_none() { continue; }
-            if !combo && in_combo & m.button.bit() != 0 {
-                // Held as part of a combo: no long press for the solo.
-                rt.long_fired = true;
+            let combo_blocks_solo = !combo && in_combo & physical_button(m.button).bit() != 0;
+            if m.gesture == Gesture::DoubleTap && !down
+                && s.buttons.has(physical_button(m.button))
+                && !prev.buttons.has(physical_button(m.button))
+            {
+                // An intervening press outside this trigger is not a matching tap.
                 rt.last_press = None;
             }
 
@@ -1528,6 +1654,10 @@ impl Pipeline {
             if pressed {
                 rt.press_at = Some(now);
                 rt.long_fired = false;
+            }
+            if combo_blocks_solo {
+                rt.long_fired = true;
+                rt.last_press = None;
             }
             let (start, end) = match m.gesture {
                 Gesture::Press => (pressed, released),
@@ -1547,7 +1677,7 @@ impl Pipeline {
                 }
                 Gesture::DoubleTap => {
                     let mut start = false;
-                    if pressed {
+                    if pressed && !combo_blocks_solo {
                         let win = Duration::from_millis(m.double_ms.clamp(100, 1000) as u64);
                         if rt
                             .last_press
@@ -1566,6 +1696,13 @@ impl Pipeline {
 
             if start {
                 rt.active = true;
+                if deferred_mapping(m) {
+                    gesture_fired |= physical_button(m.button).bit();
+                    for button in m.buttons() {
+                        rt.mute_latch |= physical_button(button).bit() | button.bit();
+                    }
+                    suppress |= rt.mute_latch;
+                }
                 if let Action::HoldProfile { name, then, press } = &m.action {
                     // Held only as long as the buttons are: the behavior
                     // setting doesn't apply.
@@ -1631,7 +1768,26 @@ impl Pipeline {
                 }
             }
         }
-        let mut inject = modifier.inject;
+        // Modifier replay must respect a muted mapping on the same button.
+        // Explicit gamepad action injections below are separate.
+        let mut inject = modifier.inject & !owned & !suppress;
+        let consumed = gesture_fired | suppress | consuming_combo | dedicated;
+        for button in ds_proto::Buttons(deferred_bits | owned).iter() {
+            let bit = button.bit();
+            let modifier_wait = profile.modifiers.iter()
+                .filter(|rule| physical_button(rule.button) == button)
+                .map(|rule| rule.wait_ms.clamp(50, 1000)).max().unwrap_or(0);
+            let forward_ms = (long_bits & bit == 0 && double_ms[button as usize] != 0)
+                .then_some(double_ms[button as usize].max(modifier_wait));
+            let (hide, replay) = self.deferred_gestures[button as usize].update(
+                s.buttons.has(button), prev.buttons.has(button), candidate & bit != 0,
+                double_ms[button as usize], forward_ms, consumed & bit != 0,
+                (modifier.inject | modifier.suppress) & !owned & bit != 0, now,
+            );
+            if hide { suppress |= bit; }
+            if replay && consumed & bit == 0 { inject |= bit; }
+        }
+        suppress |= modifier.suppress & !owned;
         let mut helper = 0u32;
         // Xbox buttons go to the virtual Xbox pad, else to the parked Xbox
         // pad or the helper pad (see `process`).
@@ -2120,6 +2276,225 @@ mod hold_profile_tests {
             action: Action::TurnOffController,
             ..Mapping::default()
         }
+    }
+
+    #[test]
+    fn muted_touchpad_long_press_preserves_short_clicks() {
+        let _g = gate();
+        let mut r = rig(vec![Mapping {
+            button: Button::Touchpad,
+            mute: true,
+            gesture: Gesture::LongPress,
+            long_ms: 500,
+            action: Action::TurnOffController,
+            ..Mapping::default()
+        }]);
+        r.step(&[]);
+        let profile = r.engine.profiles.get_or_first("Base");
+        let up = centered(&[]);
+        let down = centered(&[Button::Touchpad]);
+        let bit = Button::Touchpad.bit();
+        let t = r.at + Duration::from_millis(10);
+        let mut frame = |s: &InputState, prev: &InputState, ms| {
+            let (suppress, inject, _) = r.pipe.mappings(&r.engine, &r.device, &profile, s, prev, t + Duration::from_millis(ms));
+            ((s.buttons.0 & !suppress) | inject) & bit != 0
+        };
+        assert!(!frame(&down, &up, 0));
+        assert!(frame(&up, &down, 90), "short click reaches the game on release");
+        assert!(frame(&up, &up, 120), "hold replay across multiple reports");
+        assert!(!frame(&up, &up, 150));
+        assert!(!frame(&down, &up, 200));
+        assert!(!frame(&down, &down, 710));
+        assert!(!frame(&up, &down, 720), "mapped long press must not replay");
+        assert_eq!(take_offs(), vec![MAC.to_string()]);
+    }
+
+    #[test]
+    fn timed_modifier_and_muted_long_press_have_one_replay_owner() {
+        let _g = gate();
+        let mut r = rig(vec![
+            Mapping { button: Button::R3, mute: true, gesture: Gesture::LongPress,
+                long_ms: 500, action: Action::TurnOffController, ..Mapping::default() },
+            Mapping { button: Button::R1, with: vec![Button::R3], mute: true,
+                action: Action::TurnOffController, ..Mapping::default() },
+        ]);
+        r.step(&[]);
+        let mut profile = (*r.engine.profiles.get_or_first("Base")).clone();
+        profile.modifiers.push(crate::mapping::Modifier::default());
+        let up = centered(&[]);
+        let down = centered(&[Button::R3]);
+        let combo = centered(&[Button::R3, Button::R1]);
+        let bit = Button::R3.bit();
+        let t = r.at + Duration::from_millis(10);
+        let mut frame = |s: &InputState, prev: &InputState, ms| {
+            let (suppress, inject, _) = r.pipe.mappings(&r.engine, &r.device, &profile, s, prev, t + Duration::from_millis(ms));
+            ((s.buttons.0 & !suppress) | inject) & bit != 0
+        };
+        assert!(!frame(&down, &up, 0));
+        assert!(frame(&up, &down, 80));
+        assert!(!frame(&up, &up, 150));
+        assert!(!frame(&down, &up, 200));
+        assert!(!frame(&down, &down, 450), "modifier timeout must not leak a pending long press");
+        assert!(!frame(&down, &down, 700));
+        assert!(!frame(&up, &down, 710));
+        assert!(!frame(&down, &up, 800));
+        assert!(!frame(&combo, &down, 850));
+        assert!(!frame(&down, &combo, 880));
+        assert!(!frame(&up, &down, 900));
+        assert_eq!(take_offs(), vec![MAC.to_string(), MAC.to_string()]);
+    }
+
+    #[test]
+    fn double_tap_replays_only_unmatched_single_press() {
+        let _g = gate();
+        for mode in [None, Some(crate::mapping::ModifierMode::Timed), Some(crate::mapping::ModifierMode::Dedicated)] {
+            let mut r = rig(vec![Mapping {
+                button: Button::R3, mute: true, gesture: Gesture::DoubleTap,
+                double_ms: 400, action: Action::TurnOffController, ..Mapping::default()
+            }]);
+            r.step(&[]);
+            let mut profile = (*r.engine.profiles.get_or_first("Base")).clone();
+            if let Some(mode) = mode {
+                profile.modifiers.push(crate::mapping::Modifier { mode, ..Default::default() });
+            }
+            let up = centered(&[]);
+            let down = centered(&[Button::R3]);
+            let bit = Button::R3.bit();
+            let t = r.at + Duration::from_millis(10);
+            let mut frame = |s: &InputState, prev: &InputState, ms| {
+                let (suppress, inject, _) = r.pipe.mappings(&r.engine, &r.device, &profile, s, prev, t + Duration::from_millis(ms));
+                ((s.buttons.0 & !suppress) | inject) & bit != 0
+            };
+            assert!(!frame(&down, &up, 0));
+            assert!(!frame(&up, &down, 40));
+            assert!(!frame(&up, &up, 250));
+            assert_eq!(frame(&up, &up, 401), mode != Some(crate::mapping::ModifierMode::Dedicated));
+            assert!(!frame(&up, &up, 460));
+            assert!(take_offs().is_empty());
+            assert!(!frame(&down, &up, 500));
+            assert!(!frame(&up, &down, 540));
+            assert!(!frame(&down, &up, 600));
+            assert!(!frame(&up, &down, 640));
+            assert!(!frame(&up, &up, 1100));
+            assert_eq!(take_offs(), vec![MAC.to_string()]);
+            assert!(!frame(&down, &up, 1200));
+            assert_eq!(frame(&down, &down, 1601), mode != Some(crate::mapping::ModifierMode::Dedicated),
+                "holding past the double-tap window passes a normal game hold");
+            assert!(!frame(&up, &down, 1650));
+            assert!(!frame(&up, &up, 1700));
+            assert!(take_offs().is_empty());
+        }
+    }
+
+    #[test]
+    fn consecutive_short_presses_replay_with_a_release_between_them() {
+        let mut state = super::DeferredGesture::default();
+        let t = Instant::now();
+        let mut frame = |down, was, ms| state.update(down, was, down, 0, None, false, false, t + Duration::from_millis(ms));
+        assert_eq!(frame(true, false, 0), (true, false));
+        assert_eq!(frame(false, true, 10), (false, true));
+        assert_eq!(frame(true, false, 20), (true, true));
+        assert_eq!(frame(false, true, 30), (false, true));
+        assert_eq!(frame(false, false, 60), (false, false));
+        assert_eq!(frame(false, false, 80), (false, true));
+        assert_eq!(frame(false, false, 130), (false, false));
+    }
+
+    #[test]
+    fn a_pending_chord_tap_does_not_take_ownership_of_the_next_modifier_press() {
+        let _g = gate();
+        let mut r = rig(vec![
+            Mapping { button: Button::R3, with: vec![Button::L1], mute: true,
+                gesture: Gesture::DoubleTap, double_ms: 400,
+                action: Action::TurnOffController, ..Mapping::default() },
+            Mapping { button: Button::R1, with: vec![Button::R3], mute: true,
+                action: Action::TurnOffController, ..Mapping::default() },
+        ]);
+        r.step(&[]);
+        let mut profile = (*r.engine.profiles.get_or_first("Base")).clone();
+        profile.modifiers.push(crate::mapping::Modifier::default());
+        let up = centered(&[]);
+        let modifier = centered(&[Button::R3]);
+        let first_chord = centered(&[Button::R3, Button::L1]);
+        let other_chord = centered(&[Button::R3, Button::R1]);
+        let bit = Button::R3.bit();
+        let t = r.at + Duration::from_millis(10);
+        let mut frame = |s: &InputState, prev: &InputState, ms| {
+            let (suppress, inject, _) = r.pipe.mappings(&r.engine, &r.device, &profile, s, prev, t + Duration::from_millis(ms));
+            ((s.buttons.0 & !suppress) | inject) & bit != 0
+        };
+        assert!(!frame(&first_chord, &up, 0));
+        assert!(!frame(&up, &first_chord, 40));
+        assert!(!frame(&modifier, &up, 100), "the new standalone modifier still waits");
+        assert!(frame(&up, &modifier, 140), "the standalone modifier replays once");
+        assert!(!frame(&up, &up, 200));
+        assert!(frame(&up, &up, 401), "the earlier unmatched chord has its own replay");
+        assert!(!frame(&up, &up, 460));
+        assert!(take_offs().is_empty());
+
+        assert!(!frame(&first_chord, &up, 500));
+        assert!(!frame(&up, &first_chord, 540));
+        assert!(!frame(&other_chord, &up, 600));
+        assert!(!frame(&up, &other_chord, 650));
+        assert!(!frame(&up, &up, 1000), "a consumed second press cancels an unresolved double tap");
+        assert_eq!(take_offs(), vec![MAC.to_string()]);
+    }
+
+    #[test]
+    fn muted_press_mapping_does_not_leak_a_timed_modifier_replay() {
+        let _g = gate();
+        let mut r = rig(vec![Mapping {
+            button: Button::R3, mute: true, gesture: Gesture::Press,
+            action: Action::TurnOffController, ..Mapping::default()
+        }]);
+        r.step(&[]);
+        let mut profile = (*r.engine.profiles.get_or_first("Base")).clone();
+        profile.modifiers.push(crate::mapping::Modifier::default());
+        let up = centered(&[]);
+        let down = centered(&[Button::R3]);
+        let bit = Button::R3.bit();
+        let t = r.at + Duration::from_millis(10);
+        let mut frame = |s: &InputState, prev: &InputState, ms| {
+            let (suppress, inject, _) = r.pipe.mappings(&r.engine, &r.device, &profile, s, prev, t + Duration::from_millis(ms));
+            ((s.buttons.0 & !suppress) | inject) & bit != 0
+        };
+        assert!(!frame(&down, &up, 0));
+        assert!(!frame(&up, &down, 40), "the mapped tap must stay hidden");
+        assert!(!frame(&up, &up, 55));
+        assert!(!frame(&up, &up, 80));
+        assert_eq!(take_offs(), vec![MAC.to_string()]);
+    }
+
+    #[test]
+    fn muted_chord_long_press_preserves_unmatched_base_click() {
+        let _g = gate();
+        let mut r = rig(vec![Mapping {
+            button: Button::Cross, with: vec![Button::R3], mute: true,
+            gesture: Gesture::LongPress, long_ms: 500,
+            action: Action::TurnOffController, ..Mapping::default()
+        }]);
+        r.step(&[]);
+        let mut profile = (*r.engine.profiles.get_or_first("Base")).clone();
+        profile.modifiers.push(crate::mapping::Modifier::default());
+        let up = centered(&[]);
+        let modifier = centered(&[Button::R3]);
+        let combo = centered(&[Button::R3, Button::Cross]);
+        let bit = Button::Cross.bit();
+        let t = r.at + Duration::from_millis(10);
+        let mut frame = |s: &InputState, prev: &InputState, ms| {
+            let (suppress, inject, _) = r.pipe.mappings(&r.engine, &r.device, &profile, s, prev, t + Duration::from_millis(ms));
+            ((s.buttons.0 & !suppress) | inject) & bit != 0
+        };
+        assert!(!frame(&modifier, &up, 0));
+        assert!(!frame(&combo, &modifier, 10));
+        assert!(frame(&modifier, &combo, 90));
+        assert!(!frame(&up, &modifier, 150));
+        assert!(!frame(&modifier, &up, 200));
+        assert!(!frame(&combo, &modifier, 210));
+        assert!(!frame(&combo, &combo, 710));
+        assert!(!frame(&modifier, &combo, 720));
+        assert!(!frame(&up, &modifier, 730));
+        assert_eq!(take_offs(), vec![MAC.to_string()]);
     }
 
     /// "Base" holds "Chord" with the given mapping. In Chord, Cross turns
